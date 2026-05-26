@@ -33,8 +33,14 @@ NPROBE     = 32
 BM25_PATH     = os.getenv("BM25_PATH",     "./doc_bm25.json")
 MANIFEST_PATH = os.getenv("MANIFEST_PATH", "./doc_manifest.json")
 
-RETRIEVAL_TOP_K = int(os.getenv("RETRIEVAL_TOP_K", "8"))
-MIN_SCORE       = float(os.getenv("MIN_SCORE",      "0.10"))
+RETRIEVAL_TOP_K  = int(os.getenv("RETRIEVAL_TOP_K",  "8"))
+MIN_SCORE        = float(os.getenv("MIN_SCORE",       "0.10"))
+
+# Reranker settings
+RERANKER_ENABLED = os.getenv("RERANKER_ENABLED", "true").lower() == "true"
+RERANKER_MODEL   = os.getenv("RERANKER_MODEL",   "BAAI/bge-reranker-v2-m3")
+RERANKER_TOP_K   = int(os.getenv("RERANKER_TOP_K",   "8"))
+RERANKER_POOL_K  = int(os.getenv("RERANKER_POOL_K",  "30"))  # retrieve this many before reranking
 
 CHUNK_SIZE      = int(os.getenv("CHUNK_SIZE",      "800"))
 CHUNK_OVERLAP   = int(os.getenv("CHUNK_OVERLAP",   "160"))

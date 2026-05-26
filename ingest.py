@@ -60,6 +60,7 @@ def run(pdf_path: str, force: bool = False):
     all_ids   = []; all_vecs  = []; all_texts = []
     all_pages = []; all_sects = []; all_idxs  = []
     all_types = []; all_fmcodes = []; all_eqcodes = []; all_tids = []
+    all_clauses = []; all_parents = []; all_sections = []
 
     batch_size = cfg.INGEST_BATCH
     for i in range(0, len(to_ingest), batch_size):
@@ -67,16 +68,19 @@ def run(pdf_path: str, force: bool = False):
         texts = [c.text for c in batch]
         vecs  = embed_batch(client, texts)
 
-        all_ids.extend([c.chunk_id        for c in batch])
+        all_ids.extend([c.chunk_id           for c in batch])
         all_vecs.extend(vecs)
         all_texts.extend(texts)
-        all_pages.extend([c.page_num       for c in batch])
-        all_sects.extend([c.section_heading for c in batch])
-        all_idxs.extend([c.chunk_index    for c in batch])
-        all_types.extend([c.chunk_type     for c in batch])
-        all_fmcodes.extend([c.fm_code      for c in batch])
+        all_pages.extend([c.page_num          for c in batch])
+        all_sects.extend([c.section_heading   for c in batch])
+        all_idxs.extend([c.chunk_index        for c in batch])
+        all_types.extend([c.chunk_type        for c in batch])
+        all_fmcodes.extend([c.fm_code         for c in batch])
         all_eqcodes.extend([c.equipment_codes for c in batch])
-        all_tids.extend([c.table_id        for c in batch])
+        all_tids.extend([c.table_id           for c in batch])
+        all_clauses.extend([c.clause          for c in batch])
+        all_parents.extend([c.parent_clause   for c in batch])
+        all_sections.extend([c.doc_section    for c in batch])
 
         if (i // batch_size + 1) % 10 == 0 or i + batch_size >= len(to_ingest):
             logger.info(f"Embedded {min(i+batch_size, len(to_ingest))}/{len(to_ingest)} chunks")
@@ -84,7 +88,8 @@ def run(pdf_path: str, force: bool = False):
     if all_ids:
         store.insert(
             all_ids, all_vecs, all_texts, all_pages, all_sects,
-            all_idxs, all_types, all_fmcodes, all_eqcodes, all_tids
+            all_idxs, all_types, all_fmcodes, all_eqcodes, all_tids,
+            all_clauses, all_parents, all_sections
         )
 
     actual_dim   = len(all_vecs[0]) if all_vecs else cfg.EMBEDDING_DIM
@@ -108,6 +113,7 @@ def run(pdf_path: str, force: bool = False):
         "code_to_category":  manifest.code_to_category,
         "code_name_map":     manifest.code_name_map,
         "fm_code_index":     fm_code_index,
+        "doc_tree":          manifest.doc_tree,
         "table_pages_count": len(manifest.table_pages),
         "total_pages":       manifest.total_pages,
         "total_chunks":      manifest.total_chunks,
@@ -124,6 +130,7 @@ def run(pdf_path: str, force: bool = False):
     print(f"  Embedding dim   : {actual_dim}")
     print(f"  FM codes learned: {len(manifest.learned_codes)}")
     print(f"  FM code index   : {len(fm_code_index)} codes indexed")
+    print(f"  Document tree   : {len(manifest.doc_tree)} heading nodes")
     print(f"  Equipment names : {len(manifest.equipment_map)}")
     print(f"  Elapsed         : {elapsed}s")
 

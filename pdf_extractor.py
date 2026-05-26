@@ -2,6 +2,7 @@ import re
 import logging
 from collections import Counter
 from dataclasses import dataclass, field
+from typing import Optional
 
 import fitz
 
@@ -19,15 +20,40 @@ _NOISE_PATTERNS = [
     re.compile(r"[ \t]{3,}"),
 ]
 _HEADING_PATTERNS = [
-    re.compile(r"^(?:Annex\s+[A-Z][.\d]*\s+|[\d]+[.\d]*\s{1,3})[A-Z]"),
-    re.compile(r"^Table\s+[A-Z0-9.]+\s+[—–]"),
-    re.compile(r"^Figure\s+[A-Z0-9.]+\s+[—–]"),
+    re.compile(r"^(\d+(?:\.\d+)*)\s{1,4}([A-Z].{3,})$"),          # "5.2 Purpose of data"
+    re.compile(r"^(Annex\s+[A-Z][.\d]*)\s+(.+)$"),                  # "Annex B Failure modes"
+    re.compile(r"^(Table\s+[A-Z0-9.]+)\s+[—–]\s*(.+)$"),           # "Table B.6 — Rotating..."
+    re.compile(r"^(Figure\s+[A-Z0-9.]+)\s+[—–]\s*(.+)$"),          # "Figure 1 — ..."
 ]
 _STRUCTURAL_TOKENS = {
     "NOTE","ISO","IEC","API","THE","AND","FOR","NOT","REF",
     "SEE","ALL","CODE","TABLE","FIGURE",
 }
 
+
+# ─────────────────────────────────────────────────────────
+# Document Tree Node
+# ─────────────────────────────────────────────────────────
+
+@dataclass
+class DocNode:
+    """A node in the document heading hierarchy."""
+    clause:   str            # e.g. "5.2", "B.6", "3"
+    title:    str            # e.g. "Purpose of data collection"
+    level:    int            # 1=top, 2=sub, 3=sub-sub
+    page_num: int
+    parent:   str = ""       # parent clause e.g. "5" for "5.2"
+    children: list = field(default_factory=list)
+
+    def full_path(self) -> str:
+        if self.parent:
+            return f"{self.parent} > {self.clause}"
+        return self.clause
+
+
+# ─────────────────────────────────────────────────────────
+# Chunk dataclass — now carries hierarchical context
+# ─────────────────────────────────────────────────────────
 
 @dataclass
 class Chunk:
@@ -40,6 +66,9 @@ class Chunk:
     fm_code:         str = ""
     equipment_codes: str = ""
     table_id:        str = ""
+    clause:          str = ""   # NEW: e.g. "5.2", "B.6", "3.20"
+    parent_clause:   str = ""   # NEW: e.g. "5", "B", "3"
+    doc_section:     str = ""   # NEW: top-level section name e.g. "Terms and definitions"
     char_count:      int = field(init=False)
 
     def __post_init__(self):
@@ -51,7 +80,7 @@ class Chunk:
         m = re.search(r"FM Code: ([A-Z]{2,6})", self.text)
         if m:
             self.fm_code = m.group(1)
-        m = re.search(r"Table ([A-Z])\.?(\d+)", self.text)
+        m = re.search(r"Table ([A-Z])\.(\d+)", self.text)
         if m:
             self.table_id = f"{m.group(1)}.{m.group(2)}"
         m = re.search(r"Applies to: (.+)$", self.text, re.MULTILINE)
@@ -65,17 +94,145 @@ class Chunk:
             self.equipment_codes = ",".join(unique)
 
     def to_dict(self):
-        return {k: getattr(self,k) for k in
-                ["chunk_id","text","page_num","section_heading","chunk_index",
-                 "chunk_type","fm_code","equipment_codes","table_id"]}
+        return {k: getattr(self, k) for k in [
+            "chunk_id","text","page_num","section_heading","chunk_index",
+            "chunk_type","fm_code","equipment_codes","table_id",
+            "clause","parent_clause","doc_section",
+        ]}
 
 
 @dataclass
 class DocumentManifest:
-    total_pages: int; table_pages: set; learned_codes: set; table_headings: dict
-    equipment_map: dict; code_to_category: dict; code_name_map: dict
-    total_chunks: int; table_chunks: int; prose_chunks: int
+    total_pages:      int
+    table_pages:      set
+    learned_codes:    set
+    table_headings:   dict
+    equipment_map:    dict
+    code_to_category: dict
+    code_name_map:    dict
+    total_chunks:     int
+    table_chunks:     int
+    prose_chunks:     int
+    doc_tree:         list   # NEW: list of DocNode dicts for top-level sections
 
+
+# ─────────────────────────────────────────────────────────
+# Document Tree Builder
+# ─────────────────────────────────────────────────────────
+
+def _parse_heading_line(line: str) -> Optional[tuple[str, str, int]]:
+    """
+    Returns (clause, title, level) if line is a heading, else None.
+    Level: 1=top section, 2=subsection, 3=sub-subsection
+    """
+    s = line.strip()
+    if not s or len(s) < 4:
+        return None
+
+    for pat in _HEADING_PATTERNS:
+        m = pat.match(s)
+        if m:
+            clause = m.group(1).strip()
+            title  = m.group(2).strip() if len(m.groups()) > 1 else s
+
+            # Determine level from clause structure
+            if re.match(r"^\d+\.\d+\.\d+", clause):
+                level = 3
+            elif re.match(r"^\d+\.\d+", clause):
+                level = 2
+            elif re.match(r"^\d+$", clause):
+                level = 1
+            elif re.match(r"^Annex\s+[A-Z]", clause):
+                level = 1
+            elif re.match(r"^Table\s+", clause):
+                level = 2
+            elif re.match(r"^Figure\s+", clause):
+                level = 2
+            else:
+                level = 1
+
+            return clause, title, level
+
+    return None
+
+
+def _get_parent_clause(clause: str) -> str:
+    """Infer parent clause from clause string."""
+    # "5.2.1" → "5.2"
+    if re.match(r"^\d+\.\d+\.\d+", clause):
+        return ".".join(clause.split(".")[:2])
+    # "5.2" → "5"
+    if re.match(r"^\d+\.\d+", clause):
+        return clause.split(".")[0]
+    # "B.6" or "Table B.6" → "B" or "Annex B"
+    m = re.match(r"Table\s+([A-Z])\.(\d+)", clause)
+    if m:
+        return f"Annex {m.group(1)}"
+    m = re.match(r"Annex\s+([A-Z])\.(\d+)", clause)
+    if m:
+        return f"Annex {m.group(1)}"
+    return ""
+
+
+def build_doc_tree(doc) -> list[DocNode]:
+    """
+    Scan all pages and build a flat list of DocNodes representing
+    the document heading hierarchy.
+    """
+    nodes: list[DocNode] = []
+    seen_clauses: set = set()
+
+    for page_idx, page in enumerate(doc):
+        page_num  = page_idx + 1
+        page_text = page.get_text("text").replace("\xa0", " ")
+
+        for line in page_text.splitlines():
+            result = _parse_heading_line(line)
+            if not result:
+                continue
+            clause, title, level = result
+            if clause in seen_clauses:
+                continue
+            seen_clauses.add(clause)
+
+            parent = _get_parent_clause(clause)
+            nodes.append(DocNode(
+                clause   = clause,
+                title    = title[:120],
+                level    = level,
+                page_num = page_num,
+                parent   = parent,
+            ))
+
+    logger.info(f"Document tree: {len(nodes)} headings found")
+    return nodes
+
+
+def _find_clause_for_page(page_num: int, nodes: list[DocNode]) -> tuple[str, str, str]:
+    """
+    Given a page number, find the most specific clause active on that page.
+    Returns (clause, parent_clause, doc_section).
+    """
+    active_clause = ""
+    active_parent = ""
+    active_section = ""
+
+    for node in nodes:
+        if node.page_num <= page_num:
+            active_clause  = node.clause
+            active_parent  = node.parent
+            # Track top-level section name
+            if node.level == 1:
+                active_section = node.title
+        else:
+            break
+
+    return active_clause, active_parent, active_section
+
+
+# ─────────────────────────────────────────────────────────
+# Existing helpers (unchanged)
+# ─────────────────────────────────────────────────────────
 
 def _clean(text: str) -> str:
     text = text.replace("\xa0"," ").replace("\ufeff","").replace("\x08","")
@@ -93,8 +250,7 @@ def _norm(text):
 
 
 def _is_heading(line):
-    s = line.strip()
-    return bool(s) and any(p.match(s) for p in _HEADING_PATTERNS)
+    return _parse_heading_line(line) is not None
 
 
 def _get_blocks(page):
@@ -109,30 +265,27 @@ def _get_blocks(page):
     return out
 
 
-def _sliding_windows(text, page, heading):
+def _sliding_windows(text, page, heading, clause="", parent="", section=""):
     out, start = [], 0
     while start < len(text):
         chunk = text[start:start+cfg.CHUNK_SIZE].strip()
-        if chunk: out.append((chunk, page, heading, "prose"))
+        if chunk:
+            out.append((chunk, page, heading, "prose", clause, parent, section))
         if start+cfg.CHUNK_SIZE >= len(text): break
         start += cfg.CHUNK_SIZE - cfg.CHUNK_OVERLAP
     return out
 
 
 def _classify_page(blocks) -> str:
-    # FM matrix detection: structural signal only, no hardcoded strings
-    # Any block at left margin (x<115) with 4+ uppercase codes = equipment header
     for b in blocks:
         if b["x0"] < 115:
             codes = re.findall(r"\b([A-Z]{2,5})\b", b["text"])
             real  = [c for c in codes if c not in _STRUCTURAL_TOKENS and len(c) >= 2]
             if len(real) >= 4:
-                # Confirm FM code columns exist (blocks at x>150 starting with uppercase code)
                 fm_cols = [bb for bb in blocks
                            if bb["x0"] > 150 and re.match(r"^[A-Z]{2,5}\s", bb["text"])]
                 if len(fm_cols) >= 3:
                     return "fm_matrix"
-    # Data field table: numeric table number + required markers (*) = structural signal
     has_numeric = any(re.match(r"^Table\s+\d+[^A-Z]", b["text"]) for b in blocks)
     has_req     = sum(1 for b in blocks if "(*)" in b["text"]) >= 2
     if has_numeric and has_req: return "data_field_table"
@@ -146,7 +299,7 @@ def _classify_page(blocks) -> str:
     return "prose"
 
 
-def _parse_fm_matrix(page, heading, code_name_map):
+def _parse_fm_matrix(page, heading, code_name_map, clause="", parent="", section=""):
     blocks,words = _get_blocks(page), page.get_text("words")
     equip_codes, equip_y = [], {}
     for b in blocks:
@@ -155,7 +308,6 @@ def _parse_fm_matrix(page, heading, code_name_map):
             real  = [c for c in codes if c not in _STRUCTURAL_TOKENS]
             if len(real) < 4:
                 continue
-            # This is the equipment class header block
             part = b["text"]
             equip_codes = [c for c in re.findall(r"\b([A-Z]{2,5})\b",part) if c not in _STRUCTURAL_TOKENS]
             for w in words:
@@ -181,11 +333,15 @@ def _parse_fm_matrix(page, heading, code_name_map):
             n = len(re.findall(r"\bX\b",rest)); applies = equip_codes[:n] if n else []
         desc    = re.sub(r"(\s+X)+\s*$","",rest).strip()
         app_str = ", ".join(f"{c} ({code_name_map.get(c,c)})" for c in applies) if (code_name_map and applies) else ", ".join(applies) or "see table"
-        chunks.append(f"{heading} | FM Code: {code} | Description: {desc} | Applies to: {app_str}")
+        # Include clause context in chunk text for better retrieval
+        chunks.append((
+            f"{heading} | FM Code: {code} | Description: {desc} | Applies to: {app_str}",
+            clause, parent, section
+        ))
     return chunks
 
 
-def _parse_data_field_table(page, heading):
+def _parse_data_field_table(page, heading, clause="", parent="", section=""):
     blocks,chunks,cat = _get_blocks(page),[],""
     for b in sorted(blocks,key=lambda x:x["y0"]):
         text,x0 = b["text"],b["x0"]
@@ -197,28 +353,30 @@ def _parse_data_field_table(page, heading):
         if 55<=x0<=165:
             req   = "(required)" if "(*)" in text else "(optional)"
             clean = re.sub(r"\s+[a-h]$","",text.replace("(*)","")).strip()
-            chunks.append(f"{heading}{f' | Category: {cat}' if cat else ''} | Field: {clean} {req}")
+            chunks.append((
+                f"{heading}{f' | Category: {cat}' if cat else ''} | Field: {clean} {req}",
+                clause, parent, section
+            ))
     return chunks
 
 
 def _extract_code_name_map(doc):
-    # Extract equipment code→name from ANY page that shows code+name pairs
-    # No hardcoded table reference — works for any document structure
     code_name = {}
     skip      = {"IEC","NEMA","IEEE","BS","UL","No","Yes","NA","Table","Annex"}
-    # Pattern: "Full Equipment Name    XX" where XX is 2-5 uppercase chars
-    # Pattern: "Full equipment name    XX   No/Yes/A.x" — the trailing context
-    # confirms this is a data table row not a sentence reference
     pat1 = re.compile(r"([A-Z][a-z][a-z ,/\-]{3,40}?)\s+([A-Z]{2,5})\s+(?:No\b|A\.\d|Yes|\d+)", re.MULTILINE)
     for page in doc:
         text = page.get_text("text").replace("\xa0", " ")
-        for pat in (pat1,):
-            for m in pat.finditer(text):
-                name = re.sub(r"\s+[a-z]$", "", m.group(1)).strip()
-                code = m.group(2)
-                if (code not in skip and len(name) >= 4 and len(code) >= 2
-                        and code not in code_name and name[0].isupper()):
-                    code_name[code] = name
+        for m in pat1.finditer(text):
+            name = re.sub(r"\s+[a-z]$", "", m.group(1)).strip()
+            code = m.group(2)
+            if code in skip: continue
+            if not (2 <= len(code) <= 5): continue
+            if len(name) < 4 or len(name) > 50: continue
+            if not name[0].isupper(): continue
+            if code in code_name: continue
+            if name.endswith(",") or name.endswith("."): continue
+            if any(w in name.lower() for w in ["see ","refer","note:","i.e.","e.g.","analysis","system","data","method"]): continue
+            code_name[code] = name
     logger.info(f"Code→name: {len(code_name)} entries from document")
     return code_name
 
@@ -247,6 +405,10 @@ def _extract_equipment_map(pdf_data):
     return equip_map,code_to_cat
 
 
+# ─────────────────────────────────────────────────────────
+# Main extraction function
+# ─────────────────────────────────────────────────────────
+
 def extract_and_chunk(pdf_path: str) -> tuple[list[Chunk], DocumentManifest]:
     logger.info(f"Extracting: {pdf_path}")
     with open(pdf_path,"rb") as f: pdf_data = f.read()
@@ -254,7 +416,11 @@ def extract_and_chunk(pdf_path: str) -> tuple[list[Chunk], DocumentManifest]:
     code_name_map = _extract_code_name_map(doc)
     total_pages   = len(doc)
 
-    raw:           list[tuple] = []
+    # Build document tree first
+    doc_tree = build_doc_tree(doc)
+    logger.info(f"Document tree built: {len(doc_tree)} nodes")
+
+    raw:           list[tuple] = []   # (text, page, heading, ctype, clause, parent, section)
     learned_codes: set         = set()
     table_pages:   set         = set()
     table_headings:dict        = {}
@@ -262,30 +428,38 @@ def extract_and_chunk(pdf_path: str) -> tuple[list[Chunk], DocumentManifest]:
     cur_table_hdg              = ""
 
     for page_idx, page in enumerate(doc):
-        page_num  = page_idx+1
+        page_num  = page_idx + 1
         page_text = _clean(page.get_text("text"))
         blocks    = _get_blocks(page)
 
+        # Get hierarchical context for this page
+        clause, parent_clause, doc_section = _find_clause_for_page(page_num, doc_tree)
+
         for line in page_text.splitlines():
             ls = line.strip()
-            if _is_heading(ls):
+            result = _parse_heading_line(ls)
+            if result:
+                c, t, _ = result
                 cur_heading = ls
                 if re.match(r"^Table\s+[A-Z0-9.]+\s+[—–]",ls):
-                    cur_table_hdg = ls; table_headings[page_num] = ls
+                    cur_table_hdg = ls
+                    table_headings[page_num] = ls
 
         pc = _classify_page(blocks)
 
         if pc == "fm_matrix":
             table_pages.add(page_num)
-            for text in _parse_fm_matrix(page, cur_table_hdg, code_name_map):
-                raw.append((text,page_num,cur_table_hdg,"fm_matrix"))
-                m = re.search(r"FM Code: ([A-Z]{2,5})",text)
+            for item in _parse_fm_matrix(page, cur_table_hdg, code_name_map, clause, parent_clause, doc_section):
+                text, cl, par, sec = item
+                raw.append((text, page_num, cur_table_hdg, "fm_matrix", cl, par, sec))
+                m = re.search(r"FM Code: ([A-Z]{2,5})", text)
                 if m: learned_codes.add(m.group(1))
 
         elif pc == "data_field_table":
             table_pages.add(page_num)
-            for text in _parse_data_field_table(page, cur_table_hdg):
-                raw.append((text,page_num,cur_table_hdg,"data_field"))
+            for item in _parse_data_field_table(page, cur_table_hdg, clause, parent_clause, doc_section):
+                text, cl, par, sec = item
+                raw.append((text, page_num, cur_table_hdg, "data_field", cl, par, sec))
 
         elif pc == "toc":
             pass
@@ -298,47 +472,89 @@ def extract_and_chunk(pdf_path: str) -> tuple[list[Chunk], DocumentManifest]:
                 if re.match(r"^Table\s+",text) and "—" in text: continue
                 if len(text)<15: continue
                 if 60<=b["x0"]<=200:
-                    raw.append((f"{cur_table_hdg+': ' if cur_table_hdg else ''}{text}",page_num,cur_table_hdg,"table_row"))
+                    raw.append((
+                        f"{cur_table_hdg+': ' if cur_table_hdg else ''}{text}",
+                        page_num, cur_table_hdg, "table_row",
+                        clause, parent_clause, doc_section
+                    ))
 
         elif pc == "definitions":
             for b in blocks:
                 text = _norm(b["text"])
                 if not text or len(text)<cfg.MIN_CHUNK_CHARS: continue
                 if any(n in text for n in ["©","--`"]): continue
-                raw.append((text,page_num,cur_heading,"prose"))
+                raw.append((text, page_num, cur_heading, "prose",
+                            clause, parent_clause, doc_section))
 
         else:
-            lines,ch,cl = page_text.splitlines(),cur_heading,[]
+            lines, ch, cl_lines = page_text.splitlines(), cur_heading, []
             for line in lines:
-                if _is_heading(line.strip()):
-                    body = "\n".join(cl).strip()
+                result = _parse_heading_line(line.strip())
+                if result:
+                    body = "\n".join(cl_lines).strip()
                     if body:
-                        raw.extend(_sliding_windows(body,page_num,ch) if len(body)>cfg.CHUNK_SIZE else [(body,page_num,ch,"prose")])
-                    ch,cur_heading,cl = line.strip(),line.strip(),[line]
+                        wins = _sliding_windows(body, page_num, ch, clause, parent_clause, doc_section)
+                        raw.extend(wins if len(body) > cfg.CHUNK_SIZE
+                                   else [(body, page_num, ch, "prose", clause, parent_clause, doc_section)])
+                    ch, cur_heading, cl_lines = line.strip(), line.strip(), [line]
                 elif line.strip():
-                    cl.append(line)
-            body = "\n".join(cl).strip()
+                    cl_lines.append(line)
+            body = "\n".join(cl_lines).strip()
             if body:
-                raw.extend(_sliding_windows(body,page_num,ch) if len(body)>cfg.CHUNK_SIZE else [(body,page_num,ch,"prose")])
+                wins = _sliding_windows(body, page_num, ch, clause, parent_clause, doc_section)
+                raw.extend(wins if len(body) > cfg.CHUNK_SIZE
+                           else [(body, page_num, ch, "prose", clause, parent_clause, doc_section)])
 
     doc.close()
 
     chunks: list[Chunk] = []
-    for idx,(text,page,heading,ctype) in enumerate(raw):
+    for idx, item in enumerate(raw):
+        text, page, heading, ctype = item[0], item[1], item[2], item[3]
+        cl   = item[4] if len(item) > 4 else ""
+        par  = item[5] if len(item) > 5 else ""
+        sec  = item[6] if len(item) > 6 else ""
+
         text = text.strip()
         if not text: continue
-        if len(text)<(15 if ctype in ("fm_matrix","data_field") else cfg.MIN_CHUNK_CHARS): continue
-        chunks.append(Chunk(chunk_id=f"chunk_{idx:06d}",text=text,page_num=page,
-                            section_heading=heading,chunk_index=idx,chunk_type=ctype))
+        if len(text) < (15 if ctype in ("fm_matrix","data_field") else cfg.MIN_CHUNK_CHARS): continue
+
+        chunks.append(Chunk(
+            chunk_id        = f"chunk_{idx:06d}",
+            text            = text,
+            page_num        = page,
+            section_heading = heading,
+            chunk_index     = idx,
+            chunk_type      = ctype,
+            clause          = cl,
+            parent_clause   = par,
+            doc_section     = sec,
+        ))
 
     table_c = sum(1 for c in chunks if c.chunk_type in ("table_row","fm_matrix","data_field"))
-    prose_c = sum(1 for c in chunks if c.chunk_type=="prose")
-    equip_map,code_to_cat = _extract_equipment_map(pdf_data)
+    prose_c = sum(1 for c in chunks if c.chunk_type == "prose")
+    equip_map, code_to_cat = _extract_equipment_map(pdf_data)
 
     manifest = DocumentManifest(
-        total_pages=total_pages, table_pages=table_pages, learned_codes=learned_codes,
-        table_headings=table_headings, equipment_map=equip_map, code_to_category=code_to_cat,
-        code_name_map=code_name_map, total_chunks=len(chunks), table_chunks=table_c, prose_chunks=prose_c,
+        total_pages      = total_pages,
+        table_pages      = table_pages,
+        learned_codes    = learned_codes,
+        table_headings   = table_headings,
+        equipment_map    = equip_map,
+        code_to_category = code_to_cat,
+        code_name_map    = code_name_map,
+        total_chunks     = len(chunks),
+        table_chunks     = table_c,
+        prose_chunks     = prose_c,
+        doc_tree         = [{"clause": n.clause, "title": n.title,
+                             "level": n.level, "page": n.page_num,
+                             "parent": n.parent} for n in doc_tree],
     )
-    logger.info(f"Done: {len(chunks)} chunks | fm={sum(1 for c in chunks if c.chunk_type=='fm_matrix')} | df={sum(1 for c in chunks if c.chunk_type=='data_field')} | prose={prose_c}")
+
+    logger.info(
+        f"Done: {len(chunks)} chunks | "
+        f"fm={sum(1 for c in chunks if c.chunk_type=='fm_matrix')} | "
+        f"df={sum(1 for c in chunks if c.chunk_type=='data_field')} | "
+        f"prose={prose_c} | "
+        f"tree_nodes={len(doc_tree)}"
+    )
     return chunks, manifest

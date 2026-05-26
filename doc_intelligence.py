@@ -22,6 +22,7 @@ Fields:
 - fm_code: extracted FM code if intent is code_lookup (e.g. "AIR"), else ""
 - equipment_code: 2-5 char equipment code if intent is equipment (e.g. "CO" for compressors), else ""
 - table_id: table identifier if intent is table_ref (e.g. "B.6"), else ""
+- clause: clause number if intent is section_ref (e.g. "5", "3.2", "B"), else ""
 
 INTENT RULES:
 - smalltalk: greetings, thanks, how are you → top_k: 0
@@ -117,8 +118,17 @@ class DocumentIntelligence:
                 "HIGH", [], question, intent, t0, 0
             )
 
+        # Vague query: build a helpful navigation response from the document tree
+        if intent == "general" and len(question.split()) <= 5:
+            tree_response = self._handle_vague_query(question)
+            if tree_response:
+                return self._make_result(tree_response, "HIGH", [], question, "document_info", t0, 0)
+
+        clause = analysis.get("clause", "").strip()
+
         # Route to appropriate retrieval strategy
-        hits = self._route_retrieval(intent, fm_code, equip_code, table_id, search_query, k)
+        hits = self._route_retrieval(intent, fm_code, equip_code, table_id,
+                                     clause, search_query, k, question)
 
         if not hits:
             return self._make_result(
@@ -152,11 +162,19 @@ class DocumentIntelligence:
 
     def _route_retrieval(
         self, intent: str, fm_code: str, equip_code: str,
-        table_id: str, search_query: str, k: int
+        table_id: str, clause: str, search_query: str, k: int,
+        original_query: str = "",
     ) -> list[dict]:
         # FM code lookup: use manifest index + Milvus filter (deterministic)
         if intent == "code_lookup" and fm_code:
             hits = self._retriever.retrieve_by_fm_code(fm_code)
+            if hits:
+                return hits
+
+        # Clause/section reference: filter by clause field
+        if intent == "section_ref" and clause:
+            vec  = self._embed(search_query)
+            hits = self._retriever.retrieve_by_clause(clause, vec)
             if hits:
                 return hits
 
@@ -170,12 +188,44 @@ class DocumentIntelligence:
         # Equipment failure modes: filter by equipment_code (precise)
         if intent == "equipment" and equip_code:
             vec  = self._embed(search_query)
-            hits = self._retriever.retrieve_by_equipment(equip_code, vec, top_k=k)
+            hits = self._retriever.retrieve_by_equipment(
+                equip_code, vec, top_k=k, query=original_query
+            )
             if hits:
                 return hits
 
         # All other intents: semantic search (BM25 + dense)
-        return self._retriever.retrieve(search_query, k)
+        return self._retriever.retrieve(search_query, k, original_query=original_query)
+
+    def _handle_vague_query(self, question: str) -> str | None:
+        """For vague queries, use the document tree to provide navigation guidance."""
+        manifest = get_manifest()
+        tree     = manifest.get("doc_tree", [])
+        if not tree:
+            return None
+
+        # Build top-level section list
+        top_sections = [n for n in tree if n.get("level") == 1]
+        if not top_sections:
+            return None
+
+        lines = ["This document covers the following main sections:"]
+        lines.append("")
+        for n in top_sections[:15]:
+            clause = n.get("clause","")
+            title  = n.get("title","")
+            page   = n.get("page","")
+            lines.append(f"  {clause} — {title}  (page {page})")
+
+        lines.append("")
+        lines.append("You can ask about:")
+        lines.append("  — A specific failure mode code: e.g. 'tell me about AIR'")
+        lines.append("  — Failure modes for equipment: e.g. 'failure modes for compressors'")
+        lines.append("  — A full table: e.g. 'list all codes from Table B.6'")
+        lines.append("  — A section: e.g. 'what does section 5 say'")
+        lines.append("  — A work order: paste the maintenance description directly")
+
+        return "\n".join(lines)
 
     def _analyse_query(self, question: str, history: list[dict]) -> dict:
         history_text = ""
@@ -261,12 +311,14 @@ class DocumentIntelligence:
         if "does not cover" in answer or "please rephrase" in answer.lower():
             if "|" not in answer:
                 return "LOW"
-        top   = hits[0]["score"] if hits else 0.0
-        n_rel = sum(1 for h in hits if h["score"] > 0.3)
-        if hits and hits[0].get("source","") in ("filtered","filtered+semantic","direct"):
+        # Use reranker score if available (more reliable than embedding score)
+        top_score = hits[0].get("reranker_score", hits[0].get("score", 0.0)) if hits else 0.0
+        n_rel     = sum(1 for h in hits
+                        if h.get("reranker_score", h.get("score", 0.0)) > 0.3)
+        if hits and hits[0].get("source","") in ("filtered","filtered+semantic","direct","clause_filter"):
             return "HIGH"
-        if top > 0.5 and n_rel >= 3: return "HIGH"
-        if top > 0.3 and n_rel >= 2: return "MEDIUM"
+        if top_score > 0.6 and n_rel >= 2: return "HIGH"
+        if top_score > 0.3 and n_rel >= 1: return "MEDIUM"
         return "LOW"
 
     def _make_result(self, answer, confidence, sources, question, intent, t0, chunks_used):

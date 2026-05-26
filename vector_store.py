@@ -34,6 +34,9 @@ class VectorStore:
         schema.add_field("fm_code",         DataType.VARCHAR,      max_length=16)
         schema.add_field("equipment_codes", DataType.VARCHAR,      max_length=512)
         schema.add_field("table_id",        DataType.VARCHAR,      max_length=32)
+        schema.add_field("clause",          DataType.VARCHAR,      max_length=32)
+        schema.add_field("parent_clause",   DataType.VARCHAR,      max_length=32)
+        schema.add_field("doc_section",     DataType.VARCHAR,      max_length=256)
         idx = self.client.prepare_index_params()
         idx.add_index(
             field_name  = "embedding",
@@ -66,6 +69,9 @@ class VectorStore:
         fm_codes:        list[str],
         equipment_codes: list[str],
         table_ids:       list[str],
+        clauses:         list[str],
+        parent_clauses:  list[str],
+        doc_sections:    list[str],
         batch_size:      int = 200,
     ) -> int:
         total, inserted = len(chunk_ids), 0
@@ -83,6 +89,9 @@ class VectorStore:
                     "fm_code":         fm_codes[i],
                     "equipment_codes": equipment_codes[i][:511],
                     "table_id":        table_ids[i],
+                    "clause":          clauses[i],
+                    "parent_clause":   parent_clauses[i],
+                    "doc_section":     doc_sections[i][:255],
                 }
                 for i in range(s, e)
             ]
@@ -102,7 +111,8 @@ class VectorStore:
             filter          = expr,
             limit           = k,
             output_fields   = ["id","text","page_num","section","chunk_index",
-                               "chunk_type","fm_code","equipment_codes","table_id"],
+                               "chunk_type","fm_code","equipment_codes","table_id",
+                               "clause","parent_clause","doc_section"],
         )
         hits = []
         for hit in results[0]:
@@ -129,7 +139,8 @@ class VectorStore:
             collection_name = self.collection,
             filter          = expr,
             output_fields   = ["id","text","page_num","section","chunk_type",
-                               "fm_code","equipment_codes","table_id"],
+                               "fm_code","equipment_codes","table_id",
+                               "clause","parent_clause","doc_section"],
             limit           = limit,
         )
         return [
@@ -142,6 +153,9 @@ class VectorStore:
                 "fm_code":         r.get("fm_code",""),
                 "equipment_codes": r.get("equipment_codes",""),
                 "table_id":        r.get("table_id",""),
+                "clause":          r.get("clause",""),
+                "parent_clause":   r.get("parent_clause",""),
+                "doc_section":     r.get("doc_section",""),
                 "score":           1.0,
             }
             for r in results

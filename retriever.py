@@ -6,6 +6,7 @@ from collections import defaultdict
 import config as cfg
 from bm25_index   import BM25Index
 from vector_store import VectorStore
+from reranker     import rerank as _rerank
 
 logger = logging.getLogger(__name__)
 
@@ -92,20 +93,55 @@ class Retriever:
             for h in hits: h["source"] = "filtered"
         return hits
 
-    def retrieve_by_equipment(self, equip_code: str, query_vec: list[float], top_k: int = 30) -> list[dict]:
+    def retrieve_by_clause(self, clause: str, query_vec: list[float]) -> list[dict]:
+        """Retrieve all chunks under a specific clause or its children."""
         if not self._store: return []
-        expr = f'equipment_codes like "%{equip_code}%"'
-        hits = self._store.search(query_vec, top_k=top_k, expr=expr)
+        # Exact clause match OR children (clause like "5.%")
+        expr  = f'clause == "{clause}" or clause like "{clause}.%"'
+        hits  = self._store.get_by_filter(expr, limit=100)
+        # Also try parent_clause match for table/annex children
+        expr2 = f'parent_clause == "{clause}"'
+        hits2 = self._store.get_by_filter(expr2, limit=100)
+        seen, merged = set(), []
+        for h in hits + hits2:
+            if h["chunk_id"] not in seen:
+                seen.add(h["chunk_id"])
+                h["source"] = "clause_filter"
+                merged.append(h)
+        return merged
+
+    def retrieve_by_section(self, section_keyword: str, query_vec: list[float], top_k: int = 20) -> list[dict]:
+        """Retrieve chunks from a named document section."""
+        if not self._store: return []
+        # Search doc_section field for keyword
+        hits = self._store.search(query_vec, top_k=top_k,
+                                   expr=f'doc_section like "%{section_keyword}%"')
+        for h in hits: h["source"] = "section_filter"
+        return hits
+
+    def retrieve_by_equipment(self, equip_code: str, query_vec: list[float],
+                              top_k: int = 30, query: str = "") -> list[dict]:
+        if not self._store: return []
+        pool_k = max(top_k, cfg.RERANKER_POOL_K)
+        expr   = f'equipment_codes like "%{equip_code}%"'
+        hits   = self._store.search(query_vec, top_k=pool_k, expr=expr)
         if hits:
             for h in hits: h["source"] = "filtered+semantic"
-        bm25_hits = self._bm25_search(equip_code + " failure modes", top_k // 2) if self._bm25 else []
+        bm25_hits  = self._bm25_search(equip_code + " failure modes", pool_k // 2) if self._bm25 else []
         equip_bm25 = [h for h in bm25_hits if equip_code in h.get("text","")]
-        return _merge(equip_bm25, hits, top_k)
+        merged     = _merge(equip_bm25, hits, pool_k)
+        if query and cfg.RERANKER_ENABLED:
+            return _rerank(query, merged, cfg.RERANKER_TOP_K)
+        return merged[:top_k]
 
-    def retrieve(self, search_query: str, top_k: int) -> list[dict]:
-        bm25_hits  = self._bm25_search(search_query, top_k)
-        dense_hits = self._dense_search(search_query, top_k)
-        return _merge(bm25_hits, dense_hits, top_k)
+    def retrieve(self, search_query: str, top_k: int, original_query: str = "") -> list[dict]:
+        pool_k     = max(top_k, cfg.RERANKER_POOL_K)
+        bm25_hits  = self._bm25_search(search_query, pool_k)
+        dense_hits = self._dense_search(search_query, pool_k)
+        merged     = _merge(bm25_hits, dense_hits, pool_k)
+        if original_query and cfg.RERANKER_ENABLED:
+            return _rerank(original_query, merged, cfg.RERANKER_TOP_K)
+        return merged[:top_k]
 
     def _bm25_search(self, query: str, k: int) -> list[dict]:
         if not self._bm25: return []
