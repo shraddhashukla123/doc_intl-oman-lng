@@ -130,6 +130,8 @@ def run(pdf_path: str, force: bool = False):
     print(f"  Embedding dim   : {actual_dim}")
     print(f"  FM codes learned: {len(manifest.learned_codes)}")
     print(f"  FM code index   : {len(fm_code_index)} codes indexed")
+    print(f"  Mechanism rows  : {sum(1 for c in chunks if c.chunk_type=='mechanism_row')} (Table B.2)")
+    print(f"  Cause rows      : {sum(1 for c in chunks if c.chunk_type=='cause_row')} (Table B.3)")
     print(f"  Document tree   : {len(manifest.doc_tree)} heading nodes")
     print(f"  Equipment names : {len(manifest.equipment_map)}")
     print(f"  Elapsed         : {elapsed}s")

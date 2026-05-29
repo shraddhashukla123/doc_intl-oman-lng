@@ -30,6 +30,9 @@ _STRUCTURAL_TOKENS = {
     "SEE","ALL","CODE","TABLE","FIGURE",
 }
 
+# Populated dynamically at ingest time — no hardcoding
+_mech_categories: dict = {}
+
 
 # ─────────────────────────────────────────────────────────
 # Document Tree Node
@@ -290,6 +293,10 @@ def _classify_page(blocks) -> str:
     has_req     = sum(1 for b in blocks if "(*)" in b["text"]) >= 2
     if has_numeric and has_req: return "data_field_table"
     if sum(1 for b in blocks if "....." in b["text"]) >= 3: return "toc"
+    # Failure mechanism table (Table B.2 style): numbered codes like "1 Mechanical failure", "1.1 Leakage"
+    # Requires sub-codes with dot notation (1.1, 2.3 etc) to distinguish from taxonomy table
+    sub_codes = sum(1 for b in blocks if re.match(r"^\d+\.\d+\s+[A-Z]", b["text"]) and len(b["text"]) > 8)
+    if sub_codes >= 3: return "mechanism_table"
     if sum(1 for b in blocks if re.match(r"^\d+\.\d+\s+\w",b["text"])) >= 3: return "definitions"
     has_tbl = any(re.match(r"^Table\s+[A-Z0-9.]+\s+[—–]",b["text"]) and b["y0"]<200 for b in blocks)
     if has_tbl:
@@ -420,6 +427,27 @@ def extract_and_chunk(pdf_path: str) -> tuple[list[Chunk], DocumentManifest]:
     doc_tree = build_doc_tree(doc)
     logger.info(f"Document tree built: {len(doc_tree)} nodes")
 
+    # Pre-scan document for failure mechanism category headers
+    # Restricted to last 120 pages (Annex area) to avoid matching main clause headers
+    # Uses keyword filter to distinguish "Mechanical failure" from "Scope"
+    global _mech_categories
+    _mech_categories = {}
+    mech_page_start = max(1, total_pages - 120)
+    _cat_pattern     = re.compile(r"^([1-9])\s+([A-Z][a-z][a-zA-Z/ ]{2,35})(?=\s+\1\.|\s*$)")
+    _mech_keywords   = re.compile(r"failure|influence|miscellaneous", re.IGNORECASE)
+    for page_idx2, page2 in enumerate(doc):
+        if page_idx2 < mech_page_start: continue
+        for b in _get_blocks(page2):
+            m = _cat_pattern.match(b["text"])
+            if m:
+                name = m.group(2).strip()
+                if _mech_keywords.search(name):
+                    _mech_categories[m.group(1)] = name
+    if _mech_categories:
+        logger.info(f"Failure mechanism categories learned from document: {_mech_categories}")
+    else:
+        logger.info("No failure mechanism categories found — will label by code number only")
+
     raw:           list[tuple] = []   # (text, page, heading, ctype, clause, parent, section)
     learned_codes: set         = set()
     table_pages:   set         = set()
@@ -464,27 +492,125 @@ def extract_and_chunk(pdf_path: str) -> tuple[list[Chunk], DocumentManifest]:
         elif pc == "toc":
             pass
 
-        elif pc == "spec_table":
+        elif pc == "mechanism_table":
+            # Discriminate Table B.2 (failure mechanism) from Table B.3 (failure cause)
+            # using the table heading tracked in cur_table_hdg
+            is_cause_table = bool(re.search(
+                r"Table B\.3|B\.2\.3|Failure cause",
+                cur_table_hdg or cur_heading, re.IGNORECASE
+            ))
+            table_label = "Table B.3 Failure cause"     if is_cause_table else "Table B.2 Failure mechanism"
+            ctype       = "cause_row"                   if is_cause_table else "mechanism_row"
+
             table_pages.add(page_num)
-            for b in sorted(blocks,key=lambda x:x["y0"]):
+            for b in sorted(blocks, key=lambda x: x["y0"]):
                 text = b["text"]
-                if any(n in text for n in ["ISO","©","--`"]): continue
-                if re.match(r"^Table\s+",text) and "—" in text: continue
-                if len(text)<15: continue
-                if 60<=b["x0"]<=200:
+                if any(n in text for n in ["©","--`"]): continue
+                # Category header e.g. "1 Mechanical failure" or "1 Design-related"
+                cat_m = re.match(r"^([1-9])\s+([A-Z][a-z][a-zA-Z/ ]{2,40?})(?=\s+\1\.|\s*$)", text)
+                if cat_m and not re.match(r"^\d+\.\d+", text):
+                    cat_code = cat_m.group(1)
+                    cat_name = re.sub(r"\s+\d.*$", "", cat_m.group(2)).strip()
+                    mech_cur_category = f"Code {cat_code}: {cat_name}"
                     raw.append((
-                        f"{cur_table_hdg+': ' if cur_table_hdg else ''}{text}",
-                        page_num, cur_table_hdg, "table_row",
+                        f"{table_label} category: {mech_cur_category}",
+                        page_num, cur_table_hdg, ctype,
                         clause, parent_clause, doc_section
                     ))
+                    gen_m = re.search(r"\d+\.0\s+General\s+(.{10,200})", text)
+                    if gen_m:
+                        raw.append((
+                            f"{table_label} | {mech_cur_category} | Code {cat_code}.0 General: {gen_m.group(1)[:200]}",
+                            page_num, cur_table_hdg, ctype,
+                            clause, parent_clause, doc_section
+                        ))
+                    continue
+                # Sub-code row: "1.1 Leakage", "1.1 Improper capacity" etc
+                sub_m = re.match(r"^(\d+\.\d+)\s+(.+)", text)
+                if sub_m and len(text) > 8:
+                    subcode  = sub_m.group(1)
+                    cat_num  = subcode.split(".")[0]
+                    cat_name = _mech_categories.get(cat_num, f"Category {cat_num}")
+                    category = f"Code {cat_num}: {cat_name}"
+                    desc     = sub_m.group(2).strip()
+                    raw.append((
+                        f"{table_label} | {category} | Code {subcode}: {desc}",
+                        page_num, cur_table_hdg, ctype,
+                        clause, parent_clause, doc_section
+                    ))
+                elif len(text) > 20:
+                    cat_label = locals().get("mech_cur_category", "")
+                    if cat_label:
+                        raw.append((
+                            f"{table_label} | {cat_label} | {text}",
+                            page_num, cur_table_hdg, ctype,
+                            clause, parent_clause, doc_section
+                        ))
+
+        elif pc == "spec_table":
+            table_pages.add(page_num)
+            # Detect numbered classification tables (e.g. Table 2 — Taxonomy)
+            # If 4+ blocks start with digits 1-9, group them into a single chunk
+            numbered_rows = [b["text"] for b in sorted(blocks, key=lambda x: x["y0"])
+                             if re.match(r"^[1-9]\s+[A-Z]", b["text"]) and len(b["text"]) > 10]
+            if len(numbered_rows) >= 4:
+                # Build a single comprehensive chunk for the whole classification table
+                heading_text = cur_table_hdg or cur_heading
+                all_rows = []
+                for b in sorted(blocks, key=lambda x: x["y0"]):
+                    text = b["text"]
+                    if any(n in text for n in ["©","--`"]): continue
+                    if re.match(r"^Table\s+", text) and "—" in text: continue
+                    if len(text) < 5: continue
+                    all_rows.append(text)
+                combined = f"{heading_text}\n" + "\n".join(all_rows)
+                if len(combined) > cfg.CHUNK_SIZE:
+                    # Sliding window for very long tables
+                    raw.extend(_sliding_windows(combined, page_num, cur_heading,
+                                                clause, parent_clause, doc_section))
+                else:
+                    raw.append((combined, page_num, cur_table_hdg, "table_row",
+                                clause, parent_clause, doc_section))
+            else:
+                for b in sorted(blocks,key=lambda x:x["y0"]):
+                    text = b["text"]
+                    if any(n in text for n in ["ISO","©","--`"]): continue
+                    if re.match(r"^Table\s+",text) and "—" in text: continue
+                    if len(text)<15: continue
+                    if 60<=b["x0"]<=200:
+                        raw.append((
+                            f"{cur_table_hdg+': ' if cur_table_hdg else ''}{text}",
+                            page_num, cur_table_hdg, "table_row",
+                            clause, parent_clause, doc_section
+                        ))
 
         elif pc == "definitions":
-            for b in blocks:
+            # Group consecutive blocks into a single definition chunk per clause
+            cur_def_clause = ""
+            cur_def_lines  = []
+            for b in sorted(blocks, key=lambda x: x["y0"]):
                 text = _norm(b["text"])
-                if not text or len(text)<cfg.MIN_CHUNK_CHARS: continue
+                if not text or len(text) < 5: continue
                 if any(n in text for n in ["©","--`"]): continue
-                raw.append((text, page_num, cur_heading, "prose",
-                            clause, parent_clause, doc_section))
+                # Detect clause number start: "3.8 corrective maintenance..."
+                clause_m = re.match(r"^(\d+\.\d+)\s+(.+)", text)
+                if clause_m:
+                    # Save previous definition
+                    if cur_def_lines:
+                        full = " ".join(cur_def_lines).strip()
+                        if len(full) >= cfg.MIN_CHUNK_CHARS:
+                            raw.append((full, page_num, cur_heading, "prose",
+                                        cur_def_clause, parent_clause, doc_section))
+                    cur_def_clause = clause_m.group(1)
+                    cur_def_lines  = [text]
+                else:
+                    cur_def_lines.append(text)
+            # Save last definition
+            if cur_def_lines:
+                full = " ".join(cur_def_lines).strip()
+                if len(full) >= cfg.MIN_CHUNK_CHARS:
+                    raw.append((full, page_num, cur_heading, "prose",
+                                cur_def_clause or clause, parent_clause, doc_section))
 
         else:
             lines, ch, cl_lines = page_text.splitlines(), cur_heading, []
@@ -516,7 +642,7 @@ def extract_and_chunk(pdf_path: str) -> tuple[list[Chunk], DocumentManifest]:
 
         text = text.strip()
         if not text: continue
-        if len(text) < (15 if ctype in ("fm_matrix","data_field") else cfg.MIN_CHUNK_CHARS): continue
+        if len(text) < (15 if ctype in ("fm_matrix","data_field","mechanism_row","cause_row") else cfg.MIN_CHUNK_CHARS): continue
 
         chunks.append(Chunk(
             chunk_id        = f"chunk_{idx:06d}",
