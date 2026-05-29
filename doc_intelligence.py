@@ -66,7 +66,8 @@ Rules:
 6. Definitions: quote exact document wording first, then plain-English explanation.
 7. Always cite source pages: Source: Page(s) X
 8. If context is insufficient: say "The context does not cover this specific query."
-9. For follow-up questions: answer in context of the conversation — refer to previous results when relevant."""
+9. For follow-up questions: answer in context of the conversation — refer to previous results when relevant.
+10. Counting and arithmetic: if the user asks "how many", count the items in the retrieved context and state the number explicitly. Example: if asked "how many equipment classes", list them AND state "Total: X equipment classes". Always derive counts, totals, and simple calculations from the retrieved data — this is not fabrication, it is reasoning on retrieved facts."""
 
 
 class DocumentIntelligence:
